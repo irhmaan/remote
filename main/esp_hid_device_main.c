@@ -27,7 +27,16 @@ static const char *TAG = "ESP32-Remote";
 #define HID_BATTERY_LEVEL 50
 
 #define BTN_GPIO 0
+
+#define DEBOUNCE_MS 30
+#define LONG_MS 500   // hold time for a long press
+#define REPEAT_MS 150 // volume repeat rate while held
+
+#define VOL_UP_BIT 0x40   // byte 0, bit 6
+#define VOL_DOWN_BIT 0x80 // byte 0, bit 7
+
 #define KEY_PLAY_PAUSE 5
+#define KEY_ASSISTANT 6
 #define KEY_NEXT 10
 #define KEY_PREV 11
 
@@ -38,6 +47,25 @@ typedef struct
     TaskHandle_t task_hdl;
     esp_hidd_dev_t *hid_dev;
 } local_param_t;
+
+typedef struct
+{
+    gpio_num_t gpio;
+    uint8_t short_b0, short_key; // sent on short press (on release)
+    uint8_t long_b0, long_key;   // sent on long press
+    bool long_repeat;            // keep sending while held
+    /* runtime state */
+    int raw, stable;
+    int64_t raw_since, pressed_at, last_repeat;
+    bool long_fired;
+} btn_t;
+
+static btn_t s_btns[] = {
+    {.gpio = 5, .short_key = KEY_PLAY_PAUSE, .long_key = KEY_ASSISTANT},
+    {.gpio = 4, .short_key = KEY_NEXT, .long_b0 = VOL_UP_BIT, .long_repeat = true},
+    {.gpio = 6, .short_key = KEY_PREV, .long_b0 = VOL_DOWN_BIT, .long_repeat = true},
+};
+#define NUM_BTNS (sizeof(s_btns) / sizeof(s_btns[0]))
 
 #if CONFIG_BT_NIMBLE_ENABLED
 static local_param_t s_ble_hid_param = {0};
@@ -109,7 +137,7 @@ const unsigned char mediaReportMap[] = {
     0x09,
     0xCD, // Usage (Play/Pause)
     0x09,
-    0xB1, // Usage (Pause)
+    0xCF, //   Usage (Voice Command)
     0x09,
     0xB2, // Usage (Record)
     0x09,
@@ -172,19 +200,47 @@ static esp_hid_device_config_t ble_hid_config = {
 
 /* Report ID 3, 2 bytes: byte0 = keypad/channel/vol up (bit6)/vol down (bit7),
    byte1 low nibble = media key. */
-static void send_media_key(uint8_t key)
-{
-    uint8_t buf[2] = {0, key};
-    esp_hidd_dev_input_set(s_ble_hid_param.hid_dev, 0, 3, buf, 2); // press
-    vTaskDelay(pdMS_TO_TICKS(30));
-    buf[1] = 0;
-    esp_hidd_dev_input_set(s_ble_hid_param.hid_dev, 0, 3, buf, 2); // release
-}
+// static void send_media_key(uint8_t key)
+// {
+//     uint8_t buf[2] = {0, key};
+//     esp_hidd_dev_input_set(s_ble_hid_param.hid_dev, 0, 3, buf, 2); // press
+//     vTaskDelay(pdMS_TO_TICKS(30));
+//     buf[1] = 0;
+//     esp_hidd_dev_input_set(s_ble_hid_param.hid_dev, 0, 3, buf, 2); // release
+// }
+
+// static esp_err_t button_init(void)
+// {
+//     gpio_config_t io = {
+//         .pin_bit_mask = 1ULL << BTN_GPIO,
+//         .mode = GPIO_MODE_INPUT,
+//         .pull_up_en = GPIO_PULLUP_ENABLE,
+//         .pull_down_en = GPIO_PULLDOWN_DISABLE,
+//         .intr_type = GPIO_INTR_DISABLE,
+//     };
+
+//     esp_err_t err = gpio_config(&io);
+//     if (err != ESP_OK)
+//     {
+//         ESP_LOGE(TAG, "GPIO configuration failed: %s", esp_err_to_name(err));
+//         return err;
+//     }
+
+//     ESP_LOGI(TAG, "GPIO configuration done");
+//     return ESP_OK;
+// }
 
 static esp_err_t button_init(void)
 {
+    uint64_t mask = 0;
+    for (size_t i = 0; i < NUM_BTNS; i++)
+    {
+        mask |= 1ULL << s_btns[i].gpio;
+        s_btns[i].raw = s_btns[i].stable = 1; // released (pull-up)
+    }
+
     gpio_config_t io = {
-        .pin_bit_mask = 1ULL << BTN_GPIO,
+        .pin_bit_mask = mask,
         .mode = GPIO_MODE_INPUT,
         .pull_up_en = GPIO_PULLUP_ENABLE,
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
@@ -197,40 +253,105 @@ static esp_err_t button_init(void)
         ESP_LOGE(TAG, "GPIO configuration failed: %s", esp_err_to_name(err));
         return err;
     }
-
     ESP_LOGI(TAG, "GPIO configuration done");
     return ESP_OK;
+}
+
+static void send_hid(uint8_t b0, uint8_t key)
+{
+    uint8_t buf[2] = {b0, key};
+    esp_err_t e = esp_hidd_dev_input_set(s_ble_hid_param.hid_dev, 0, 3, buf, 2); // press
+    if (e != ESP_OK)
+    {
+        ESP_LOGW(TAG, "press send failed: %s", esp_err_to_name(e));
+        return;
+    }
+    vTaskDelay(pdMS_TO_TICKS(20));
+    buf[0] = 0;
+    buf[1] = 0;
+    e = esp_hidd_dev_input_set(s_ble_hid_param.hid_dev, 0, 3, buf, 2); // release
+    if (e != ESP_OK)
+        ESP_LOGW(TAG, "release send failed: %s", esp_err_to_name(e));
+}
+
+static void button_poll(btn_t *b, int64_t now)
+{
+    int raw = gpio_get_level(b->gpio);
+    if (raw != b->raw)
+    {
+        b->raw = raw;
+        b->raw_since = now;
+    }
+
+    if (raw != b->stable && now - b->raw_since >= DEBOUNCE_MS)
+    {
+        b->stable = raw;
+        if (raw == 0)
+        { // pressed
+            b->pressed_at = now;
+            b->long_fired = false;
+        }
+        else if (!b->long_fired)
+        { // released before long press
+            ESP_LOGI(TAG, "gpio %d short", b->gpio);
+            send_hid(b->short_b0, b->short_key);
+        }
+    }
+
+    if (b->stable == 0)
+    { // being held
+        if (!b->long_fired && now - b->pressed_at >= LONG_MS)
+        {
+            b->long_fired = true;
+            b->last_repeat = now;
+            ESP_LOGI(TAG, "gpio %d long", b->gpio);
+            send_hid(b->long_b0, b->long_key);
+        }
+        else if (b->long_fired && b->long_repeat &&
+                 now - b->last_repeat >= REPEAT_MS)
+        {
+            b->last_repeat = now;
+            send_hid(b->long_b0, b->long_key);
+        }
+    }
 }
 
 // new function
 void ble_hid_demo_task(void *pvParameters)
 {
 
-    int clicks = 0, prev = 1;
-    int64_t last = 0;
+    // int clicks = 0, prev = 1;
+    // int64_t last = 0;
 
+    // while (1)
+    // {
+    //     int now = gpio_get_level(BTN_GPIO);
+    //     int64_t t = esp_timer_get_time() / 1000;
+
+    //     if (prev == 1 && now == 0 && t - last > 40)
+    //     {
+    //         clicks++;
+    //         last = t;
+    //     }
+    //     if (clicks && t - last > 350)
+    //     {
+    //         ESP_LOGI(TAG, "clicks = %d", clicks);
+    //         if (clicks == 1)
+    //             send_media_key(KEY_PLAY_PAUSE);
+    //         else if (clicks == 2)
+    //             send_media_key(KEY_NEXT);
+    //         else
+    //             send_media_key(KEY_PREV);
+    //         clicks = 0;
+    //     }
+    //     prev = now;
+    //     vTaskDelay(pdMS_TO_TICKS(10));
+    // }
     while (1)
     {
-        int now = gpio_get_level(BTN_GPIO);
-        int64_t t = esp_timer_get_time() / 1000;
-
-        if (prev == 1 && now == 0 && t - last > 40)
-        {
-            clicks++;
-            last = t;
-        }
-        if (clicks && t - last > 350)
-        {
-            ESP_LOGI(TAG, "clicks = %d", clicks);
-            if (clicks == 1)
-                send_media_key(KEY_PLAY_PAUSE);
-            else if (clicks == 2)
-                send_media_key(KEY_NEXT);
-            else
-                send_media_key(KEY_PREV);
-            clicks = 0;
-        }
-        prev = now;
+        int64_t now = esp_timer_get_time() / 1000;
+        for (size_t i = 0; i < NUM_BTNS; i++)
+            button_poll(&s_btns[i], now);
         vTaskDelay(pdMS_TO_TICKS(10));
     }
 }
