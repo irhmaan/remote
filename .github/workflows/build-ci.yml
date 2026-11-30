@@ -38,8 +38,9 @@ jobs:
         with:
           tag_name: dev-${{ github.run_number }}
           name: Dev build ${{ github.run_number }}
-          target_commitish: ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
           prerelease: true
           files: |
             build/esp32-remote.bin
-            fail_on_unmatched_files: true
+           # build/merged-binary.bin
+          fail_on_unmatched_files: true
