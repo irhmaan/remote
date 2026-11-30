@@ -11,6 +11,14 @@
 #include "esp_log.h"
 #include "nvs_flash.h"
 #include "esp_bt.h"
+#include "esp_hidd.h"
+#include "esp_hid_gap.h"
+#include "driver/gpio.h"
+#include "esp_timer.h"
+// deep sleep libraries 
+#include "esp_sleep.h"
+#include "driver/rtc_io.h"
+
 
 #if CONFIG_BT_NIMBLE_ENABLED
 #include "host/ble_hs.h"
@@ -18,10 +26,11 @@
 #include "nimble/nimble_port_freertos.h"
 #endif
 
-#include "esp_hidd.h"
-#include "esp_hid_gap.h"
-#include "driver/gpio.h"
-#include "esp_timer.h"
+// deep sleep timer, activity and btn mask to identify which btn caused wakeup
+#define IDLE_SLEEP_MS 60000          // sleep after 60 s with no button activity
+
+static volatile int64_t s_last_activity = 0;   // ms, updated on any button edge
+static uint64_t s_wake_mask = 0;               // which button woke us (0 = normal boot)
 
 static const char *TAG = "ESP32-Remote";
 #define HID_BATTERY_LEVEL 50
@@ -286,6 +295,7 @@ static void button_poll(btn_t *b, int64_t now)
     if (raw != b->stable && now - b->raw_since >= DEBOUNCE_MS)
     {
         b->stable = raw;
+        s_last_activity = now;
         if (raw == 0)
         { // pressed
             b->pressed_at = now;
@@ -302,6 +312,7 @@ static void button_poll(btn_t *b, int64_t now)
     { // being held
         if (!b->long_fired && now - b->pressed_at >= LONG_MS)
         {
+            s_last_activity = now;  
             b->long_fired = true;
             b->last_repeat = now;
             ESP_LOGI(TAG, "gpio %d long", b->gpio);
@@ -313,6 +324,43 @@ static void button_poll(btn_t *b, int64_t now)
             b->last_repeat = now;
             send_hid(b->long_b0, b->long_key);
         }
+    }
+}
+// sleep function 
+static void enter_deep_sleep(void)
+{
+    uint64_t mask = 0;
+    for (size_t i = 0; i < NUM_BTNS; i++) mask |= 1ULL << s_btns[i].gpio;
+
+    // If a button is held low, ANY_LOW would wake us instantly. Wait for release.
+    bool held;
+    do {
+        held = false;
+        for (size_t i = 0; i < NUM_BTNS; i++)
+            if (gpio_get_level(s_btns[i].gpio) == 0) held = true;
+        if (held) vTaskDelay(pdMS_TO_TICKS(20));
+    } while (held);
+
+    ESP_LOGI(TAG, "entering deep sleep");
+    ESP_ERROR_CHECK(esp_sleep_enable_ext1_wakeup_io(mask, ESP_EXT1_WAKEUP_ANY_LOW));
+
+    // Keep the pull-ups active so the idle level is high and a press pulls low.
+    esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+    for (size_t i = 0; i < NUM_BTNS; i++) {
+        rtc_gpio_pullup_en(s_btns[i].gpio);
+        rtc_gpio_pulldown_dis(s_btns[i].gpio);
+    }
+    esp_deep_sleep_start();
+}
+
+// idle task
+static void idle_task(void *arg)
+{
+    s_last_activity = esp_timer_get_time() / 1000;
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (esp_timer_get_time() / 1000 - s_last_activity > IDLE_SLEEP_MS)
+            enter_deep_sleep();
     }
 }
 
@@ -347,6 +395,20 @@ void ble_hid_demo_task(void *pvParameters)
     //     prev = now;
     //     vTaskDelay(pdMS_TO_TICKS(10));
     // }
+    s_last_activity = esp_timer_get_time() / 1000;
+
+    // Replay the press that woke the chip from deep sleep (once, after connect).
+    if (s_wake_mask) {
+        for (size_t i = 0; i < NUM_BTNS; i++) {
+            btn_t *b = &s_btns[i];
+            // Already released: send its short action. If still held, normal
+            // press handling below takes over, so a long press still works.
+            if ((s_wake_mask & (1ULL << b->gpio)) && gpio_get_level(b->gpio) == 1)
+                send_hid(b->short_b0, b->short_key);
+        }
+        s_wake_mask = 0;
+    }
+
     while (1)
     {
         int64_t now = esp_timer_get_time() / 1000;
@@ -471,6 +533,12 @@ void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+    // catpure the wake btn asap
+
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT1) 
+    {
+        s_wake_mask = esp_sleep_get_ext1_wakeup_status();
+    }
 
     if (button_init() != ESP_OK)
     {
@@ -480,6 +548,8 @@ void app_main(void)
     ESP_LOGI(TAG, "setting hid gap, mode:%d", HID_DEV_MODE);
     ret = esp_hid_gap_init(HID_DEV_MODE);
     ESP_ERROR_CHECK(ret);
+    // idle task create for deep sleep
+    xTaskCreate(idle_task, "idle", 3072, NULL, 3, NULL);
 
 #if CONFIG_BT_NIMBLE_ENABLED
     ret = esp_hid_ble_gap_adv_init(ESP_HID_APPEARANCE_GENERIC, ble_hid_config.device_name);
