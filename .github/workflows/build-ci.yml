@@ -6,7 +6,7 @@ on:
       - dev
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -18,7 +18,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Build ESP32-S3
+      - name: Build ESP32-S3-Firmware
         shell: bash
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
@@ -32,3 +32,15 @@ jobs:
           name: firmware
           path: build/esp32-remote.bin
           if-no-files-found: error
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: dev-${{ github.run_number }}
+          name: Dev build ${{ github.run_number }}
+          target_commitish: ${{ github.run_number }}
+          prerelease: true
+          files: |
+            build/esp32-remote.bin
+            build/merged-binary.bin
+            fail_on_unmatched_files: true
