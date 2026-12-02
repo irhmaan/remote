@@ -15,28 +15,12 @@ Before project configuration and build, be sure to set the correct chip target u
 ```bash
 idf.py set-target <chip_name>
 ```
-The BT hid device plays as a mouse. When the connection is successfully established, users can follow the usage below to operate the 'mouse'.
 
-```
-########################################################################
-BT hid mouse demo usage:
-You can input these value to simulate mouse: 'q', 'w', 'e', 'a', 's', 'd', 'h'
-q -- click the left key
-w -- move up
-e -- click the right key
-a -- move left
-s -- move down
-d -- move right
-h -- show the help
-########################################################################
-```
-
-The BLE hid device plays as a remote control. When the connection is successfully established, the remote control will set volume up and down periodically.
 This example implements a BLE HID device.
 
 ### Hardware Required
 
-* A development board with ESP32 SoC (e.g., ESP32-DevKitC, ESP-WROVER-KIT, etc.)
+* A development board with ESP32 SoC (e.g., ESP32-S3 or C3. )
 * A USB cable for Power supply and programming
 
 See [Development Boards](https://www.espressif.com/en/products/devkits) for more information about it.
@@ -79,14 +63,6 @@ I (27457) HID_DEV_DEMO: Send the volume
 I (29557) HID_DEV_DEMO: Send the volume
 I (31657) HID_DEV_DEMO: Send the volume
 I (33757) HID_DEV_DEMO: Send the volume
-I (35857) HID_DEV_DEMO: Send the volume
-I (37957) HID_DEV_DEMO: Send the volume
-I (40057) HID_DEV_DEMO: Send the volume
-I (42157) HID_DEV_DEMO: Send the volume
-I (44257) HID_DEV_DEMO: Send the volume
-I (46357) HID_DEV_DEMO: Send the volume
-I (48457) HID_DEV_DEMO: Send the volume
-I (50557) HID_DEV_DEMO: Send the volume
 ...
 ```
 
@@ -112,58 +88,6 @@ I (40946) HID_DEV_DEMO: Send the volume
 I (40946) NimBLE: GATT procedure initiated: notify;
 I (40946) NimBLE: att_handle=37
 I (40946) NimBLE: notify_tx event; conn_handle=0 attr_handle=37 status=0 is_indication=0
-```
-
-### Keyboard Mode
-
-```text
-I (436) HID_DEV_DEMO: setting ble device
-I (436) HID_DEV_DEMO: BLE Host Task Started
-I (436) HID_DEV_BLE: START
-I (446) NimBLE: GAP procedure initiated: advertise;
-I (11526) ESP_HID_GAP: connection established; status=0
-I (11526) HID_DEV_BLE: CONNECT
-I (11576) ESP_HID_GAP: mtu update event; conn_handle=0 cid=4 mtu=256
-I (12116) ESP_HID_GAP: PASSKEY_ACTION_EVENT started
-I (12116) ESP_HID_GAP: Enter passkey 123456on the peer side
-I (13826) ESP_HID_GAP: subscribe event; conn_handle=0 attr_handle=37 reason=1 prevn=0 curn=1 previ=0 curi=0
-I (16576) NimBLE: encryption change event; status=0
-########################################################################
-BT hid keyboard demo usage:
-########################################################################
-I (22306) NimBLE: GATT procedure initiated: notify;
-I (22306) NimBLE: att_handle=37
-I (22306) NimBLE: notify_tx event; conn_handle=0 attr_handle=37 status=0 is_indication=0
-```
-
-### Mouse Mode
-
-```text
-I (446) HID_DEV_DEMO: setting ble device
-I (446) HID_DEV_DEMO: BLE Host Task Started
-I (456) HID_DEV_BLE: START
-I (456) NimBLE: GAP procedure initiated: advertise;
-I (10556) ESP_HID_GAP: connection established; status=0
-I (10556) HID_DEV_BLE: CONNECT
-I (10606) ESP_HID_GAP: mtu update event; conn_handle=0 cid=4 mtu=256
-I (11136) ESP_HID_GAP: PASSKEY_ACTION_EVENT started
-I (11136) ESP_HID_GAP: Enter passkey 123456on the peer side
-I (12656) ESP_HID_GAP: subscribe event; conn_handle=0 attr_handle=37 reason=1 prevn=0 curn=1 previ=0 curi=0
-I (15606) NimBLE: encryption change event; status=0
-########################################################################
-BT hid mouse demo usage:
-You can input these value to simulate mouse: 'q', 'w', 'e', 'a', 's', 'd', 'h'
-q -- click the left key
-w -- move up
-e -- click the right key
-a -- move left
-s -- move down
-d -- move right
-h -- show the help
-########################################################################
-I (18166) NimBLE: GATT procedure initiated: notify;
-I (18166) NimBLE: att_handle=37
-I (18166) NimBLE: notify_tx event; conn_handle=0 attr_handle=37 status=0 is_indication=0
 ```
 
 ## Troubleshooting
