@@ -39,17 +39,33 @@ static const char *TAG = "ESP32-Remote";
 
 #define DEBOUNCE_MS 30
 #define LONG_MS 500   // hold time for a long press
-#define REPEAT_MS 150 // volume repeat rate while held
 
 #define VOL_UP_BIT 0x40   // byte 0, bit 6
 #define VOL_DOWN_BIT 0x80 // byte 0, bit 7
 
+// keys
 #define KEY_PLAY_PAUSE 5
 #define KEY_ASSISTANT 6
 #define KEY_NEXT 10
 #define KEY_PREV 11
+#define KEY_MUTE   1
+#define KEY_FF     8
+#define KEY_REWIND 9
+#define KEY_STOP   12
 
-// TODO: adding to test ci build on dev branch. Remove later.
+// actions
+#define ACT_NONE        {0, 0}
+#define ACT_PLAY_PAUSE  {0, KEY_PLAY_PAUSE}
+#define ACT_ASSISTANT   {0, KEY_ASSISTANT}
+#define ACT_NEXT        {0, KEY_NEXT}
+#define ACT_PREV        {0, KEY_PREV}
+#define ACT_VOL_UP      {VOL_UP_BIT, 0}
+#define ACT_VOL_DOWN    {VOL_DOWN_BIT, 0}
+#define ACT_MUTE        {0, KEY_MUTE}
+
+typedef struct { uint8_t b0, key; } hid_action_t;
+
+typedef enum { G_SHORT, G_LONG, G_COUNT } gesture_t;
 
 typedef struct
 {
@@ -57,23 +73,23 @@ typedef struct
     esp_hidd_dev_t *hid_dev;
 } local_param_t;
 
-typedef struct
-{
-    gpio_num_t gpio;
-    uint8_t short_b0, short_key; // sent on short press (on release)
-    uint8_t long_b0, long_key;   // sent on long press
-    bool long_repeat;            // keep sending while held
+typedef struct {
+    gpio_num_t   gpio;
+    hid_action_t act[G_COUNT];
+    uint16_t     long_ms;      // 0 = use LONG_MS
+    uint16_t     repeat_ms;    // 0 = no repeat while held
     /* runtime state */
-    int raw, stable;
+    int     raw, stable;
     int64_t raw_since, pressed_at, last_repeat;
-    bool long_fired;
+    bool    long_fired;
 } btn_t;
 
 static btn_t s_btns[] = {
-    {.gpio = 5, .short_key = KEY_PLAY_PAUSE, .long_key = KEY_ASSISTANT},
-    {.gpio = 4, .short_key = KEY_NEXT, .long_b0 = VOL_UP_BIT, .long_repeat = true},
-    {.gpio = 6, .short_key = KEY_PREV, .long_b0 = VOL_DOWN_BIT, .long_repeat = true},
+    { .gpio = 5, .act = { [G_SHORT] = ACT_PLAY_PAUSE, [G_LONG] = ACT_ASSISTANT } },
+    { .gpio = 4, .act = { [G_SHORT] = ACT_NEXT,     [G_LONG] = ACT_VOL_UP }, .repeat_ms = 350 },
+    { .gpio = 6, .act = { [G_SHORT] = ACT_PREV,   [G_LONG] = ACT_VOL_DOWN }, .repeat_ms = 350 },
 };
+
 #define NUM_BTNS (sizeof(s_btns) / sizeof(s_btns[0]))
 
 #if CONFIG_BT_NIMBLE_ENABLED
@@ -283,46 +299,39 @@ static void send_hid(uint8_t b0, uint8_t key)
         ESP_LOGW(TAG, "release send failed: %s", esp_err_to_name(e));
 }
 
+// helper functions
+static bool has_action(const hid_action_t *a) { return a->b0 || a->key; }
+static void fire(const hid_action_t *a)       { if (has_action(a)) send_hid(a->b0, a->key); }
+
+
 static void button_poll(btn_t *b, int64_t now)
 {
     int raw = gpio_get_level(b->gpio);
-    if (raw != b->raw)
-    {
-        b->raw = raw;
-        b->raw_since = now;
-    }
+    if (raw != b->raw) { b->raw = raw; b->raw_since = now; }
 
-    if (raw != b->stable && now - b->raw_since >= DEBOUNCE_MS)
-    {
+    if (raw != b->stable && now - b->raw_since >= DEBOUNCE_MS) {
         b->stable = raw;
         s_last_activity = now;
-        if (raw == 0)
-        { // pressed
+        if (raw == 0) {                       // pressed
             b->pressed_at = now;
             b->long_fired = false;
-        }
-        else if (!b->long_fired)
-        { // released before long press
+        } else if (!b->long_fired) {          // released before a long press fired
             ESP_LOGI(TAG, "gpio %d short", b->gpio);
-            send_hid(b->short_b0, b->short_key);
+            fire(&b->act[G_SHORT]);
         }
     }
 
-    if (b->stable == 0)
-    { // being held
-        if (!b->long_fired && now - b->pressed_at >= LONG_MS)
-        {
-            s_last_activity = now;  
+    if (b->stable == 0) {                     // being held
+        s_last_activity = now;
+        uint16_t lms = b->long_ms ? b->long_ms : LONG_MS;
+        if (!b->long_fired && has_action(&b->act[G_LONG]) && now - b->pressed_at >= lms) {
             b->long_fired = true;
             b->last_repeat = now;
             ESP_LOGI(TAG, "gpio %d long", b->gpio);
-            send_hid(b->long_b0, b->long_key);
-        }
-        else if (b->long_fired && b->long_repeat &&
-                 now - b->last_repeat >= REPEAT_MS)
-        {
+            fire(&b->act[G_LONG]);
+        } else if (b->long_fired && b->repeat_ms && now - b->last_repeat >= b->repeat_ms) {
             b->last_repeat = now;
-            send_hid(b->long_b0, b->long_key);
+            fire(&b->act[G_LONG]);
         }
     }
 }
@@ -368,33 +377,6 @@ static void idle_task(void *arg)
 void ble_hid_demo_task(void *pvParameters)
 {
 
-    // int clicks = 0, prev = 1;
-    // int64_t last = 0;
-
-    // while (1)
-    // {
-    //     int now = gpio_get_level(BTN_GPIO);
-    //     int64_t t = esp_timer_get_time() / 1000;
-
-    //     if (prev == 1 && now == 0 && t - last > 40)
-    //     {
-    //         clicks++;
-    //         last = t;
-    //     }
-    //     if (clicks && t - last > 350)
-    //     {
-    //         ESP_LOGI(TAG, "clicks = %d", clicks);
-    //         if (clicks == 1)
-    //             send_media_key(KEY_PLAY_PAUSE);
-    //         else if (clicks == 2)
-    //             send_media_key(KEY_NEXT);
-    //         else
-    //             send_media_key(KEY_PREV);
-    //         clicks = 0;
-    //     }
-    //     prev = now;
-    //     vTaskDelay(pdMS_TO_TICKS(10));
-    // }
     s_last_activity = esp_timer_get_time() / 1000;
 
     // Replay the press that woke the chip from deep sleep (once, after connect).
@@ -404,7 +386,7 @@ void ble_hid_demo_task(void *pvParameters)
             // Already released: send its short action. If still held, normal
             // press handling below takes over, so a long press still works.
             if ((s_wake_mask & (1ULL << b->gpio)) && gpio_get_level(b->gpio) == 1)
-                send_hid(b->short_b0, b->short_key);
+                fire(&b->act[G_SHORT]);
         }
         s_wake_mask = 0;
     }
