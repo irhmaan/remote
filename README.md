@@ -74,3 +74,5 @@ I (82912) ESP_HID_GAP: subscribe event; conn_handle=1 attr_handle=37 reason=1 pr
 
 
 ## Troubleshooting
+When using NimBLE stack, some iOS devices do not show the volume pop up. To fix this, please set CONFIG_BT_NIMBLE_SM_LVL to value 2. iOS needs Authenticated Pairing with Encryption to show up the pop ups.
+For any technical queries, please open an issue on GitHub. We will get back to you soon.
